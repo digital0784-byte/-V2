@@ -1,0 +1,422 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // HELPER FUNCTIONS FOR ENTERPRISE MULTI-TENANCY & RBAC (PHASE 1 + PHASE 2)
+    // -------------------------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.role == 'SUPER_ADMIN' ||
+        getUserData().role == 'SUPER_ADMIN'
+      );
+    }
+
+    function isCompanyMember(companyId) {
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (getUserData().companyId == companyId && getUserData().isActive == true)
+      );
+    }
+
+    function hasCompanyRole(companyId, allowedRoles) {
+      return isCompanyMember(companyId) && (
+        isSuperAdmin() ||
+        getUserData().role in allowedRoles
+      );
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAssignedSalesRep(assignedEmployeeId) {
+      return isAuthenticated() && (
+        getUserData().id == assignedEmployeeId ||
+        getUserData().employeeId == assignedEmployeeId ||
+        request.auth.uid == assignedEmployeeId
+      );
+    }
+
+    function isAssignedDriver(driverId) {
+      return isAuthenticated() && (
+        request.auth.uid == driverId ||
+        getUserData().id == driverId ||
+        getUserData().employeeId == driverId
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // USERS COLLECTION
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isAuthenticated() && (
+        isOwner(userId) ||
+        isSuperAdmin() ||
+        (getUserData().companyId == resource.data.companyId &&
+         hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'HR_MANAGER', 'SALES_MANAGER']))
+      );
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isOwner(userId) && request.resource.data.role == 'CUSTOMER') ||
+        hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'HR_MANAGER'])
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isOwner(userId) && request.resource.data.role == resource.data.role) ||
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'HR_MANAGER'])
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // COMPANIES COLLECTION (Private company record - isolated to company & Super Admin)
+    // -------------------------------------------------------------------------
+    match /companies/{companyId} {
+      allow read: if isCompanyMember(companyId);
+      allow create: if isSuperAdmin() || isAuthenticated();
+      allow update: if isSuperAdmin() || hasCompanyRole(companyId, ['COMPANY_ADMIN']);
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 2: SUPPLIER PROFILES & VERIFICATIONS
+    // -------------------------------------------------------------------------
+    match /supplier_profiles/{supplierId} {
+      // Customers can read only public marketplace supplier profiles of VERIFIED companies
+      allow read: if isAuthenticated() && (
+        resource.data.verificationStatus == 'VERIFIED' ||
+        isCompanyMember(resource.data.companyId)
+      );
+      allow create, update: if hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR', 'WHOLESALER', 'RETAILER']);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /supplier_verifications/{verificationId} {
+      allow read: if isSuperAdmin() || isCompanyMember(resource.data.companyId);
+      allow create: if isCompanyMember(request.resource.data.companyId);
+      // Only Super Admin can approve/reject/suspend verification records
+      allow update, delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // PRODUCTS COLLECTION (Multi-tenant company isolation + public marketplace catalog)
+    // -------------------------------------------------------------------------
+    match /products/{productId} {
+      allow read: if isAuthenticated() && (
+        (resource.data.status == 'ACTIVE' && resource.data.supplierVerified == true) ||
+        isCompanyMember(resource.data.companyId)
+      );
+      allow create: if isAuthenticated() &&
+        hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR', 'WHOLESALER', 'RETAILER']);
+      allow update: if isAuthenticated() &&
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR', 'WHOLESALER', 'RETAILER', 'WAREHOUSE_MANAGER']);
+      allow delete: if isAuthenticated() &&
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN']);
+    }
+
+    // -------------------------------------------------------------------------
+    // INVENTORY & TRANSACTIONS (Strict FIFO Audit Integrity)
+    // -------------------------------------------------------------------------
+    match /inventory/{inventoryId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow write: if hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'WAREHOUSE_MANAGER', 'WAREHOUSE_EMPLOYEE']);
+    }
+
+    match /inventory_transactions/{txId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow create: if isAuthenticated() &&
+        isCompanyMember(request.resource.data.companyId) &&
+        request.resource.data.quantity != 0;
+      allow update, delete: if false; // Immutable audit log
+    }
+
+    // -------------------------------------------------------------------------
+    // WAREHOUSES & STOCK TRANSFERS
+    // -------------------------------------------------------------------------
+    match /warehouses/{warehouseId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow write: if hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'WAREHOUSE_MANAGER']);
+    }
+
+    match /stock_transfers/{transferId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow create: if hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'WAREHOUSE_MANAGER', 'SALES_MANAGER']);
+      allow update: if hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'WAREHOUSE_MANAGER', 'DRIVER']);
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // EMPLOYEES, SALES VISITS, TERRITORIES, TARGETS & COMMISSIONS
+    // -------------------------------------------------------------------------
+    match /employees/{employeeId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow write: if hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'HR_MANAGER', 'SALES_MANAGER']);
+    }
+
+    match /sales_visits/{visitId} {
+      allow read: if isAuthenticated() && (
+        isAssignedSalesRep(resource.data.employeeId) ||
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'SALES_MANAGER', 'HR_MANAGER'])
+      );
+      allow create: if isAuthenticated() && (
+        isAssignedSalesRep(request.resource.data.employeeId) ||
+        hasCompanyRole(request.resource.data.companyId, ['SALES_MANAGER', 'COMPANY_ADMIN'])
+      );
+      allow update: if isAuthenticated() && (
+        isAssignedSalesRep(resource.data.employeeId) ||
+        hasCompanyRole(resource.data.companyId, ['SALES_MANAGER', 'COMPANY_ADMIN'])
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /sales_territories/{territoryId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow write: if hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'SALES_MANAGER']);
+    }
+
+    match /sales_targets/{targetId} {
+      allow read: if isAuthenticated() && (
+        isAssignedSalesRep(resource.data.employeeId) ||
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'SALES_MANAGER', 'FINANCE_MANAGER'])
+      );
+      // Employees cannot manually modify achieved sales or targets
+      allow write: if hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'SALES_MANAGER']);
+    }
+
+    match /commission_rules/{ruleId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow write: if hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'FINANCE_MANAGER', 'SALES_MANAGER']);
+    }
+
+    match /commission_records/{recordId} {
+      allow read: if isAuthenticated() && (
+        isAssignedSalesRep(resource.data.employeeId) ||
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'FINANCE_MANAGER', 'SALES_MANAGER'])
+      );
+      // Created/updated only by backend or finance/company admin
+      allow write: if hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'FINANCE_MANAGER']);
+    }
+
+    // -------------------------------------------------------------------------
+    // DISTRIBUTOR & RETAILER NETWORK RELATIONSHIPS
+    // -------------------------------------------------------------------------
+    match /distributor_relationships/{relId} {
+      allow read: if isAuthenticated() && (
+        isCompanyMember(resource.data.parentCompanyId) ||
+        isCompanyMember(resource.data.partnerCompanyId)
+      );
+      allow create, update: if isAuthenticated() && (
+        hasCompanyRole(request.resource.data.parentCompanyId, ['COMPANY_ADMIN', 'SALES_MANAGER']) ||
+        hasCompanyRole(request.resource.data.partnerCompanyId, ['COMPANY_ADMIN'])
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /retailer_relationships/{relId} {
+      allow read: if isAuthenticated() && (
+        isCompanyMember(resource.data.distributorCompanyId) ||
+        isCompanyMember(resource.data.retailerCompanyId)
+      );
+      allow create, update: if isAuthenticated() && (
+        hasCompanyRole(request.resource.data.distributorCompanyId, ['COMPANY_ADMIN', 'SALES_MANAGER']) ||
+        hasCompanyRole(request.resource.data.retailerCompanyId, ['COMPANY_ADMIN'])
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // CUSTOMER ADDRESSES (Private to customer)
+    // -------------------------------------------------------------------------
+    match /customer_addresses/{addressId} {
+      allow read, write: if isAuthenticated() && (
+        isOwner(resource.data.customerId) ||
+        isOwner(request.resource.data.customerId) ||
+        isSuperAdmin()
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // ORDERS, DELIVERIES, DRIVER LOCATIONS & PROOF OF DELIVERY
+    // -------------------------------------------------------------------------
+    match /orders/{orderId} {
+      // Customer A can never access Customer B's order; Company A can never access Company B's order
+      allow read: if isAuthenticated() && (
+        isOwner(resource.data.customerId) ||
+        isCompanyMember(resource.data.companyId) ||
+        isAssignedDriver(resource.data.assignedDriverId) ||
+        isAssignedSalesRep(resource.data.salesRepId)
+      );
+      allow create: if isAuthenticated() && (
+        isOwner(request.resource.data.customerId) ||
+        isCompanyMember(request.resource.data.companyId)
+      );
+      allow update: if isAuthenticated() && (
+        isCompanyMember(resource.data.companyId) ||
+        isAssignedDriver(resource.data.assignedDriverId) ||
+        (isOwner(resource.data.customerId) && resource.data.orderStatus == 'PENDING' && request.resource.data.orderStatus == 'CANCELLED')
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /deliveries/{deliveryId} {
+      // Driver A can never access Driver B's assigned delivery
+      allow read: if isAuthenticated() && (
+        isCompanyMember(resource.data.companyId) ||
+        isAssignedDriver(resource.data.driverId) ||
+        isOwner(resource.data.customerId)
+      );
+      allow create: if hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'WAREHOUSE_MANAGER', 'SALES_MANAGER']);
+      allow update: if isAuthenticated() && (
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'WAREHOUSE_MANAGER']) ||
+        isAssignedDriver(resource.data.driverId)
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /driver_locations/{sessionId} {
+      allow read: if isAuthenticated() && (
+        isCompanyMember(resource.data.companyId) ||
+        isAssignedDriver(resource.data.driverId) ||
+        (isOwner(resource.data.customerId) && resource.data.isActiveSession == true)
+      );
+      allow write: if isAssignedDriver(request.resource.data.driverId) || isSuperAdmin();
+    }
+
+    match /proof_of_delivery/{podId} {
+      // Strictly isolated: never publicly readable
+      allow read: if isAuthenticated() && (
+        isCompanyMember(resource.data.companyId) ||
+        isAssignedDriver(resource.data.driverId) ||
+        isOwner(resource.data.customerId)
+      );
+      allow create: if isAuthenticated() && (
+        isAssignedDriver(request.resource.data.driverId) ||
+        isOwner(request.resource.data.customerId)
+      );
+      allow update, delete: if false; // Append-only tamper-proof POD
+    }
+
+    // -------------------------------------------------------------------------
+    // CUSTOMER PRODUCT REQUESTS & SUPPLIER OFFERS
+    // -------------------------------------------------------------------------
+    match /customer_requests/{requestId} {
+      allow read: if isAuthenticated() && (
+        isOwner(resource.data.customerId) ||
+        isSuperAdmin() ||
+        getUserData().role in ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR', 'WHOLESALER', 'RETAILER', 'SALES_MANAGER', 'SALES_REP']
+      );
+      allow create: if isAuthenticated() && isOwner(request.resource.data.customerId);
+      allow update: if isAuthenticated() && (
+        isOwner(resource.data.customerId) ||
+        isSuperAdmin() ||
+        getUserData().role in ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR', 'WHOLESALER', 'RETAILER']
+      );
+      allow delete: if isSuperAdmin() || isOwner(resource.data.customerId);
+    }
+
+    match /supplier_offers/{offerId} {
+      allow read: if isAuthenticated() && (
+        isOwner(resource.data.customerId) ||
+        isCompanyMember(resource.data.supplierCompanyId)
+      );
+      allow create: if isCompanyMember(request.resource.data.supplierCompanyId);
+      allow update: if isOwner(resource.data.customerId) || isCompanyMember(resource.data.supplierCompanyId);
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // RATINGS & REVIEWS
+    // -------------------------------------------------------------------------
+    match /ratings/{ratingId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isOwner(request.resource.data.customerId);
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if isAuthenticated() && (
+        resource.data.moderationStatus == 'APPROVED' ||
+        isOwner(resource.data.customerId) ||
+        isCompanyMember(resource.data.companyId)
+      );
+      allow create: if isAuthenticated() &&
+        isOwner(request.resource.data.customerId) &&
+        request.resource.data.rating >= 1 &&
+        request.resource.data.rating <= 5;
+      allow update: if isSuperAdmin(); // Moderation by Super Admin
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // NOTIFICATIONS & PREFERENCES
+    // -------------------------------------------------------------------------
+    match /notifications/{notifId} {
+      allow read, update: if isAuthenticated() && (
+        isOwner(resource.data.userId) ||
+        isCompanyMember(resource.data.companyId)
+      );
+      allow create: if isAuthenticated();
+      allow delete: if isSuperAdmin();
+    }
+
+    match /notification_preferences/{userId} {
+      allow read, write: if isOwner(userId) || isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // MARKETPLACE EVENTS & ANALYTICS (Company-isolated)
+    // -------------------------------------------------------------------------
+    match /marketplace_events/{eventId} {
+      allow read: if isSuperAdmin() || isCompanyMember(resource.data.companyId);
+      allow create: if isAuthenticated();
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // DEMAND INTELLIGENCE & ADVERTISEMENTS
+    // -------------------------------------------------------------------------
+    match /demand_data/{pointId} {
+      allow read: if isAuthenticated();
+      allow write: if isSuperAdmin();
+    }
+
+    match /demand_predictions/{predId} {
+      allow read: if isCompanyMember(resource.data.companyId);
+      allow write: if isSuperAdmin();
+    }
+
+    match /advertisements/{adId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        hasCompanyRole(request.resource.data.companyId, ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR']);
+      allow update: if isSuperAdmin() ||
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'MANUFACTURER', 'IMPORTER', 'DISTRIBUTOR']);
+      allow delete: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // AUDIT LOGS (Strict Append-Only Immutable Records)
+    // -------------------------------------------------------------------------
+    match /audit_logs/{logId} {
+      allow read: if isSuperAdmin() ||
+        hasCompanyRole(resource.data.companyId, ['COMPANY_ADMIN', 'FINANCE_MANAGER']);
+      allow create: if isAuthenticated();
+      allow update, delete: if false; // Append-only from client perspective
+    }
+
+    match /system_settings/{settingId} {
+      allow read: if isAuthenticated();
+      allow write: if isSuperAdmin();
+    }
+  }
+}

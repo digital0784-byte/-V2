@@ -1,0 +1,6 @@
+{
+  "name": "NUR Sales & Distribution Intelligence Platform",
+  "description": "Enterprise multilingual SaaS & Marketplace connecting Manufacturers, Importers, Distributors, Wholesalers, Retailers, and Customers with AI Demand Intelligence, Smart Supplier Matching, and Multi-Branch Logistics.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

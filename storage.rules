@@ -1,0 +1,64 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && request.auth.token.role == 'SUPER_ADMIN';
+    }
+
+    function isCompanyUser(companyId) {
+      return isAuthenticated() && (
+        request.auth.token.companyId == companyId ||
+        isSuperAdmin()
+      );
+    }
+
+    function isValidImage(maxSizeMB) {
+      return request.resource.size <= maxSizeMB * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(jpeg|png|webp)') &&
+        request.resource.name.matches('.*\\.(jpg|jpeg|png|webp)$');
+    }
+
+    // 1. Product images (Publicly readable for marketplace catalog, company-scoped write)
+    match /products/{companyId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow write: if isCompanyUser(companyId) && isValidImage(10);
+    }
+
+    // 2. Company logos & registration certificates
+    match /companies/{companyId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow write: if isCompanyUser(companyId) && (
+        isValidImage(5) ||
+        (request.resource.size <= 15 * 1024 * 1024 &&
+         request.resource.contentType == 'application/pdf' &&
+         request.resource.name.matches('.*\\.pdf$'))
+      );
+    }
+
+    // 3. Employee photos & field visit photos (Isolated to company)
+    match /employees/{companyId}/{employeeId}/{fileName} {
+      allow read: if isCompanyUser(companyId) || request.auth.uid == employeeId;
+      allow write: if (isCompanyUser(companyId) || request.auth.uid == employeeId) && isValidImage(5);
+    }
+
+    // 4. Proof of Delivery (STRICTLY PRIVATE: Never publicly readable)
+    match /proof_of_delivery/{companyId}/{deliveryId}/{fileName} {
+      allow read: if isCompanyUser(companyId) ||
+        request.auth.uid == resource.metadata.driverId ||
+        request.auth.uid == resource.metadata.customerId;
+      allow create: if isAuthenticated() && isValidImage(8);
+      allow update, delete: if false; // Tamper-proof POD
+    }
+
+    // 5. Customer Review Images
+    match /reviews/{orderId}/{customerId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.auth.uid == customerId && isValidImage(5);
+      allow update, delete: if isSuperAdmin();
+    }
+  }
+}
